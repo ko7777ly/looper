@@ -30,8 +30,242 @@ class FolderPickerHelper {
       );
     } else {
       messenger.showSnackBar(
-        SnackBar曝光: null,
+        SnackBar(
+          content: Text(currentL10n().addedSongsCount(count)),
+          duration: const Duration(seconds: 3),
+          backgroundColor: Colors.green.shade800,
+        ),
       );
     }
+  }
+
+  static void showManualPathDialog(BuildContext context, WidgetRef ref) {
+    final TextEditingController controller = TextEditingController();
+    final l10n = AppLocalizations.of(context)!;
+    showTaskDialog(
+      context: context,
+      builder: (context) {
+        return AlertDialog(
+          backgroundColor: const Color(0xFF1F1F1F),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(20),
+          ),
+          title: Text(
+            l10n.enterFolderPathManually,
+            style: const TextStyle(
+              color: Colors.white,
+              fontWeight: FontWeight.bold,
+            ),
+          ),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                l10n.folderPickerManualHint,
+                style: const TextStyle(color: Colors.white70, fontSize: 13),
+              ),
+              const SizedBox(height: 16),
+              TextField(
+                controller: controller,
+                style: const TextStyle(color: Colors.white),
+                decoration: InputDecoration(
+                  hintText: '/home/username/Music',
+                  hintStyle: const TextStyle(color: Colors.white30),
+                  filled: true,
+                  fillColor: Colors.white.withValues(alpha: 0.05),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(12),
+                    borderSide: BorderSide.none,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(),
+              child: Text(
+                l10n.cancel,
+                style: const TextStyle(color: Colors.white54),
+              ),
+            ),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: Theme.of(context).colorScheme.primary,
+                foregroundColor: Colors.white,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(10),
+                ),
+              ),
+              onPressed: () async {
+                final path = controller.text.trim();
+                Navigator.of(context).pop();
+                if (path.isNotEmpty) {
+                  final count = await ref
+                      .read(libraryProvider.notifier)
+                      .scanLibrary(path);
+                  if (context.mounted) _showScanResultSnackBar(context, count);
+                }
+              },
+              child: Text(l10n.add),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  /// Just resolves a folder path from the platform's native picker, without
+  /// pickFolder()'s side effect of immediately scanning and adding it to the
+  /// library - used by "Excluded folders" management, which wants the same
+  /// picker UI but the opposite outcome.
+  static Future<String?> pickFolderPathOnly(BuildContext context) async {
+    try {
+      if (Platform.isAndroid) {
+        return await SafFolderService.pickFolder();
+      }
+      final path = await FilePicker.getDirectoryPath();
+      // An excluded folder is matched by path prefix, so only a folder that
+      // can actually be read is worth returning on iOS (see
+      // IosMusicImportService for why a Files-app folder usually cannot).
+      if (Platform.isIOS && path != null) {
+        return IosMusicImportService.isReadable(path) ? path : null;
+      }
+      return path;
+    } catch (e) {
+      debugPrint('Error using native directory picker: $e');
+      return null;
+    }
+  }
+
+  static Future<void> pickFolder(BuildContext context, WidgetRef ref) async {
+    try {
+      String? path;
+      if (Platform.isAndroid) {
+        try {
+          path = await SafFolderService.pickFolder();
+        } on PlatformException catch (e) {
+          if (e.code == 'UNSUPPORTED_PROVIDER' && context.mounted) {
+            ScaffoldMessenger.of(context).clearSnackBars();
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text(context.l10n.chooseInternalStorageFolder),
+                duration: const Duration(seconds: 4),
+              ),
+            );
+          }
+          return;
+        }
+      } else if (Platform.isIOS) {
+        await _pickFolderIOS(context, ref);
+        return;
+      } else {
+        path = await FilePicker.getDirectoryPath();
+      }
+      if (path != null) {
+        final count = await ref
+            .read(libraryProvider.notifier)
+            .scanLibrary(path);
+        if (context.mounted) _showScanResultSnackBar(context, count);
+      } else {
+        if (context.mounted) {
+          final l10n = AppLocalizations.of(context)!;
+          // Clear any current snackbars to avoid queuing them
+          ScaffoldMessenger.of(context).clearSnackBars();
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              duration: const Duration(
+                seconds: 4,
+              ), // Explicit auto-hide duration
+              content: Text(
+                l10n.folderPickerClosed,
+                style: const TextStyle(color: Colors.white),
+              ),
+              action: SnackBarAction(
+                textColor: Colors.deepPurpleAccent,
+                label: l10n.enterManually,
+                onPressed: () => showManualPathDialog(context, ref),
+              ),
+            ),
+          );
+        }
+      }
+    } catch (e) {
+      debugPrint('Error using native directory picker: $e');
+      if (context.mounted) {
+        showManualPathDialog(context, ref);
+      }
+    }
+  }
+
+  /// iOS import.
+  ///
+  /// The Files app can hand back a folder, but only as a security-scoped URL
+  /// that dart:io cannot read once the picker closes, so a picked folder that
+  /// isn't already inside the app ("On My iPhone > Looper") contains nothing
+  /// the scanner can see. Readable folders are scanned in place; every other
+  /// folder falls back to importing the songs themselves, copied into
+  /// Documents/Music, which is then what gets scanned.
+  static Future<void> _pickFolderIOS(
+    BuildContext context,
+    WidgetRef ref,
+  ) async {
+    String? folder;
+    try {
+      folder = await FilePicker.getDirectoryPath();
+    } catch (e) {
+      debugPrint('iOS directory picker unavailable: $e');
+    }
+
+    if (folder == null) {
+      if (context.mounted) {
+        final l10n = AppLocalizations.of(context)!;
+        ScaffoldMessenger.of(context).clearSnackBars();
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            duration: const Duration(seconds: 4),
+            content: Text(
+              l10n.folderPickerClosed,
+              style: const TextStyle(color: Colors.white),
+            ),
+          ),
+        );
+      }
+      return;
+    }
+
+    if (IosMusicImportService.isReadable(folder)) {
+      final count = await ref
+          .read(libraryProvider.notifier)
+          .scanLibrary(folder);
+      if (context.mounted) _showScanResultSnackBar(context, count);
+      return;
+    }
+
+    final outcome = await IosMusicImportService.importAudioFiles(
+      extensions: LibraryScanner().supportedExtensions,
+    );
+    if (outcome.cancelled) {
+      if (context.mounted) {
+        final l10n = AppLocalizations.of(context)!;
+        ScaffoldMessenger.of(context).clearSnackBars();
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            duration: const Duration(seconds: 4),
+            content: Text(
+              l10n.folderPickerClosed,
+              style: const TextStyle(color: Colors.white),
+            ),
+          ),
+        );
+      }
+      return;
+    }
+
+    final count = await ref
+        .read(libraryProvider.notifier)
+        .scanLibrary(outcome.folderPath);
+    if (context.mounted) _showScanResultSnackBar(context, count);
   }
 }
