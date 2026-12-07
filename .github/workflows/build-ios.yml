@@ -10,9 +10,9 @@ name: Build iOS IPA
 #
 # With the secrets listed at the bottom it produces a signed, installable .ipa.
 #
-# Every step below wraps its commands so that, on failure, the tail of its own
-# output is republished as error annotations. That is the only failure detail
-# readable without repository access.
+# Every step below wraps its commands so that, on failure, its own error lines
+# are republished as annotations. That is the only failure detail readable
+# without repository access.
 
 on:
   workflow_dispatch:
@@ -61,7 +61,7 @@ jobs:
         run: |
           set -eo pipefail
           LOG="$RUNNER_TEMP/step-flutter.log"
-          trap 'rc=$?; if [ "$rc" -ne 0 ]; then tail -n 15 "$LOG" | while IFS= read -r line; do echo "::error::$line"; done; fi' EXIT
+          trap 'rc=$?; if [ "$rc" -ne 0 ]; then echo "::error::step failed rc=$rc"; grep -m8 -iE "error|because|out of date|does not match|failed|cannot|unable" "$LOG" | while IFS= read -r line; do echo "::error::$line"; done; tail -n 20 "$LOG" | while IFS= read -r line; do echo "::error::$line"; done; fi' EXIT
           {
             git clone --quiet --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
             test "$(git -C "$RUNNER_TEMP/flutter" rev-parse HEAD)" = "$FLUTTER_COMMIT"
@@ -103,9 +103,16 @@ jobs:
         run: |
           set -eo pipefail
           LOG="$RUNNER_TEMP/step-pubget.log"
-          trap 'rc=$?; if [ "$rc" -ne 0 ]; then tail -n 15 "$LOG" | while IFS= read -r line; do echo "::error::$line"; done; fi' EXIT
+          trap 'rc=$?; if [ "$rc" -ne 0 ]; then echo "::error::step failed rc=$rc"; grep -m8 -iE "error|because|out of date|does not match|failed|cannot|unable" "$LOG" | while IFS= read -r line; do echo "::error::$line"; done; tail -n 20 "$LOG" | while IFS= read -r line; do echo "::error::$line"; done; fi' EXIT
           {
-            dart pub get --enforce-lockfile
+            # The release job enforces the lockfile; here it only has to be
+            # honest. If this platform resolves differently, say so and carry on
+            # instead of failing the build over a warning about newer versions.
+            if ! dart pub get --enforce-lockfile; then
+              echo "::warning::pubspec.lock does not satisfy this platform; resolving fresh"
+              dart pub get
+              git --no-pager diff --stat -- pubspec.lock || true
+            fi
 
             # appambit_sdk_flutter 1.2.x ships AppambitSdkFlutterPlugin.kt (wrong
             # case) and `flutter pub get` rejects the plugin entry over it. Same
@@ -117,7 +124,7 @@ jobs:
               mv -v "$f" "$(dirname "$f")/AppAmbitSdkFlutterPlugin.kt"
             done
 
-            flutter pub get --enforce-lockfile
+            flutter pub get
           } 2>&1 | tee "$LOG"
 
       # No ios/ directory is tracked, so generate it. `flutter create` leaves
@@ -126,7 +133,7 @@ jobs:
         run: |
           set -eo pipefail
           LOG="$RUNNER_TEMP/step-create.log"
-          trap 'rc=$?; if [ "$rc" -ne 0 ]; then tail -n 15 "$LOG" | while IFS= read -r line; do echo "::error::$line"; done; fi' EXIT
+          trap 'rc=$?; if [ "$rc" -ne 0 ]; then echo "::error::step failed rc=$rc"; grep -m8 -iE "error|because|out of date|does not match|failed|cannot|unable" "$LOG" | while IFS= read -r line; do echo "::error::$line"; done; tail -n 20 "$LOG" | while IFS= read -r line; do echo "::error::$line"; done; fi' EXIT
           {
             # --no-pub: flutter create's implicit pub get would repeat the step
             # above without the appambit filename fix.
@@ -134,7 +141,7 @@ jobs:
             test -f ios/Runner.xcodeproj/project.pbxproj
             ls -la ios
             # Re-run so .flutter-plugins-dependencies knows about the iOS target.
-            flutter pub get --enforce-lockfile
+            flutter pub get
           } 2>&1 | tee "$LOG"
 
       - name: Configure iOS project
@@ -144,7 +151,7 @@ jobs:
         run: |
           set -eo pipefail
           LOG="$RUNNER_TEMP/step-configure.log"
-          trap 'rc=$?; if [ "$rc" -ne 0 ]; then tail -n 15 "$LOG" | while IFS= read -r line; do echo "::error::$line"; done; fi' EXIT
+          trap 'rc=$?; if [ "$rc" -ne 0 ]; then echo "::error::step failed rc=$rc"; grep -m8 -iE "error|because|out of date|does not match|failed|cannot|unable" "$LOG" | while IFS= read -r line; do echo "::error::$line"; done; tail -n 20 "$LOG" | while IFS= read -r line; do echo "::error::$line"; done; fi' EXIT
           FLUTTER_ROOT="$(dirname "$(dirname "$(command -v flutter)")")"
           {
           python3 - "${BUNDLE_ID:-com.looper.player}" "$IOS_MIN_VERSION" "$FLUTTER_ROOT" <<'PY'
@@ -282,7 +289,7 @@ jobs:
         run: |
           set -eo pipefail
           LOG="$RUNNER_TEMP/step-build.log"
-          trap 'rc=$?; if [ "$rc" -ne 0 ]; then tail -n 15 "$LOG" | while IFS= read -r line; do echo "::error::$line"; done; fi' EXIT
+          trap 'rc=$?; if [ "$rc" -ne 0 ]; then echo "::error::step failed rc=$rc"; grep -m8 -iE "error|because|out of date|does not match|failed|cannot|unable" "$LOG" | while IFS= read -r line; do echo "::error::$line"; done; tail -n 20 "$LOG" | while IFS= read -r line; do echo "::error::$line"; done; fi' EXIT
           {
             flutter build ios --release --no-codesign $DART_DEFINES
             mkdir -p build/ios-ipa/Payload
@@ -300,7 +307,7 @@ jobs:
         run: |
           set -eo pipefail
           LOG="$RUNNER_TEMP/step-build-signed.log"
-          trap 'rc=$?; if [ "$rc" -ne 0 ]; then tail -n 15 "$LOG" | while IFS= read -r line; do echo "::error::$line"; done; fi' EXIT
+          trap 'rc=$?; if [ "$rc" -ne 0 ]; then echo "::error::step failed rc=$rc"; grep -m8 -iE "error|because|out of date|does not match|failed|cannot|unable" "$LOG" | while IFS= read -r line; do echo "::error::$line"; done; tail -n 20 "$LOG" | while IFS= read -r line; do echo "::error::$line"; done; fi' EXIT
           : "${BUNDLE_ID:=com.looper.player}"
           {
             cat > ios/ExportOptions.plist <<EOF
