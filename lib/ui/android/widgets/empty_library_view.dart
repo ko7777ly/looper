@@ -1,7 +1,10 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:looper_player/ui/widgets/common/app_loading_indicator.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
+import 'package:looper_player/features/library/data/services/ios_music_import_service.dart';
 import 'package:looper_player/features/library/presentation/providers/library/library_notifier.dart';
 import 'package:looper_player/features/settings/presentation/providers/settings_notifier.dart';
 import 'package:looper_player/core/theme/app_fonts.dart';
@@ -94,8 +97,21 @@ class EmptyLibraryView extends ConsumerWidget {
               if (!isScanning) ...[
                 // Primary Action: Scan Storage
                 _EmptyActionButton(
-                  onPressed: () {
+                  onPressed: () async {
                     AppHaptics.medium();
+                    if (Platform.isIOS) {
+                      // There is no storage to scan on iOS - the library lives
+                      // in the app's own Documents, where imports are copied
+                      // and where the Files app ("On My iPhone > Looper") can
+                      // drop whole folders. See IosMusicImportService for why
+                      // a folder picked from Files can't be read in place.
+                      final docs =
+                          await IosMusicImportService.documentsDirectory();
+                      await ref
+                          .read(libraryProvider.notifier)
+                          .scanLibrary(docs.path, recordFolder: false);
+                      return;
+                    }
                     ref.read(libraryProvider.notifier).scanSavedFolders();
                   },
                   label: l10n.scanForMusic,
