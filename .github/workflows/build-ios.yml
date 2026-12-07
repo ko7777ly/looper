@@ -46,10 +46,13 @@ env:
 jobs:
   build-ios:
     # The arm64 pool (macos-15) failed to allocate a runner at all: "The job was
-    # not acquired by Runner of type hosted even after multiple attempts". The
-    # Intel image builds the same arm64 device binary and has real capacity.
-    # Both are free for public repositories.
-    runs-on: macos-15-intel
+    # not acquired by Runner of type hosted even after multiple attempts".
+    # macOS 26 for Xcode 26 (Swift 6.2): the macos-15 image's SDK does not
+    # declare MainActor.assumeIsolated(_:isolation:), which the AppAmbit iOS pod
+    # calls ("Extra argument 'isolation' in call"). The Intel image keeps the
+    # runner pool that actually allocates. All of these are free for public
+    # repositories.
+    runs-on: macos-26-intel
     timeout-minutes: 120
     steps:
       - name: Checkout repository
