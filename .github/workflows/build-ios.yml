@@ -18,8 +18,8 @@ on:
         type: string
         required: false
         default: 'com.looper.player'
-  # Runs once when this workflow itself is added/changed, so a build starts
-  # without anyone pressing a button. Normal pushes do not trigger it.
+  # Runs once when this workflow itself is added/changed, so the first build
+  # starts without anyone pressing a button. Normal pushes do not trigger it.
   push:
     branches: [main]
     paths:
@@ -59,7 +59,10 @@ jobs:
           test "$(git -C "$RUNNER_TEMP/flutter" rev-parse HEAD)" = "$FLUTTER_COMMIT"
           echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/flutter/bin/flutter" config --no-analytics
-          "$RUNNER_TEMP/flutter/bin/flutter" precache --ios
+          # --universal (not just --ios): it unpacks the web/engine artifacts,
+          # which is what puts bin/cache/pkg/sky_engine on disk. Without it the
+          # very first `dart pub get` fails with "sky_engine ... doesn't exist".
+          "$RUNNER_TEMP/flutter/bin/flutter" precache --universal --no-android
           "$RUNNER_TEMP/flutter/bin/flutter" --version
 
       - name: Show toolchain versions
@@ -89,15 +92,19 @@ jobs:
 
       - name: Install dependencies
         run: |
-          dart pub get --enforce-lockfile || {
-            echo "::warning::dart pub get failed; retrying after the appambit filename fix"
-            find "${PUB_CACHE:-$HOME/.pub-cache}/hosted" \
-              -path '*/appambit_sdk_flutter-*/android/src/main/kotlin/*/AppambitSdkFlutterPlugin.kt' |
-            while read -r f; do
-              mv -v "$f" "$(dirname "$f")/AppAmbitSdkFlutterPlugin.kt"
-            done
-            dart pub get --enforce-lockfile
-          }
+          set -euo pipefail
+          dart pub get --enforce-lockfile
+
+          # appambit_sdk_flutter 1.2.x ships AppambitSdkFlutterPlugin.kt (wrong
+          # case) and `flutter pub get` rejects the plugin entry over it. This is
+          # the same fix release.yml applies; on macOS's case-insensitive
+          # filesystem it renames the file's case in place, or does nothing.
+          find "${PUB_CACHE:-$HOME/.pub-cache}/hosted" \
+            -path '*/appambit_sdk_flutter-*/android/src/main/kotlin/*/AppambitSdkFlutterPlugin.kt' |
+          while read -r f; do
+            mv -v "$f" "$(dirname "$f")/AppAmbitSdkFlutterPlugin.kt"
+          done
+
           flutter pub get --enforce-lockfile
 
       # No ios/ directory is tracked, so generate it. `flutter create` leaves
@@ -118,13 +125,24 @@ jobs:
           IOS_MIN_VERSION: ${{ env.IOS_MIN_VERSION }}
         run: |
           set -euo pipefail
-          python3 - "${BUNDLE_ID:-com.looper.player}" "$IOS_MIN_VERSION" <<'PY'
+          FLUTTER_ROOT="$(dirname "$(dirname "$(command -v flutter)")")"
+          python3 - "${BUNDLE_ID:-com.looper.player}" "$IOS_MIN_VERSION" "$FLUTTER_ROOT" <<'PY'
           import pathlib, re, sys
 
-          bundle_id, min_version = sys.argv[1], sys.argv[2]
+          bundle_id, min_version, flutter_root = sys.argv[1], sys.argv[2], sys.argv[3]
 
-          # --- Podfile: platform floor -------------------------------------
+          # --- Podfile -----------------------------------------------------
+          # Flutter 3.50 does not write a Podfile at create time; the tool
+          # generates one from this template during the build. Create it here
+          # so the deployment target can be set before pod install.
           podfile = pathlib.Path('ios/Podfile')
+          if not podfile.exists():
+              tpl = pathlib.Path(flutter_root) / 'packages/flutter_tools/templates/cocoapods/Podfile-ios'
+              if not tpl.exists():
+                  raise SystemExit(f'Podfile template not found at {tpl}')
+              podfile.write_text(tpl.read_text())
+              print(f'Podfile: created from {tpl}')
+
           s = podfile.read_text()
           platform_line = f"platform :ios, '{min_version}'"
           if not re.search(rf"^platform :ios, '{re.escape(min_version)}'$", s, re.M):
