@@ -18,8 +18,8 @@ on:
         type: string
         required: false
         default: 'com.looper.player'
-  # Runs once when this workflow itself is added/changed, so the first build
-  # starts without anyone pressing a button. Normal pushes do not trigger it.
+  # Runs once when this workflow itself is added/changed, so a build starts
+  # without anyone pressing a button. Normal pushes do not trigger it.
   push:
     branches: [main]
     paths:
@@ -41,7 +41,11 @@ env:
 
 jobs:
   build-ios:
-    runs-on: macos-15 # arm64 (M1), free for public repositories
+    # The arm64 pool (macos-15) failed to allocate a runner at all: "The job was
+    # not acquired by Runner of type hosted even after multiple attempts". The
+    # Intel image builds the same arm64 device binary and has real capacity.
+    # Both are free for public repositories.
+    runs-on: macos-15-intel
     timeout-minutes: 120
     steps:
       - name: Checkout repository
