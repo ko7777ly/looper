@@ -9,6 +9,10 @@ name: Build iOS IPA
 # Sideloadly or AltStore, which sign it with the user's own Apple ID.
 #
 # With the secrets listed at the bottom it produces a signed, installable .ipa.
+#
+# Every step below wraps its commands so that, on failure, the tail of its own
+# output is republished as error annotations. That is the only failure detail
+# readable without repository access.
 
 on:
   workflow_dispatch:
@@ -55,15 +59,20 @@ jobs:
 
       - name: Set up Flutter
         run: |
-          git clone --quiet --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
-          test "$(git -C "$RUNNER_TEMP/flutter" rev-parse HEAD)" = "$FLUTTER_COMMIT"
-          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
-          "$RUNNER_TEMP/flutter/bin/flutter" config --no-analytics
-          # --universal (not just --ios): it unpacks the web/engine artifacts,
-          # which is what puts bin/cache/pkg/sky_engine on disk. Without it the
-          # very first `dart pub get` fails with "sky_engine ... doesn't exist".
-          "$RUNNER_TEMP/flutter/bin/flutter" precache --universal --no-android
-          "$RUNNER_TEMP/flutter/bin/flutter" --version
+          set -eo pipefail
+          LOG="$RUNNER_TEMP/step-flutter.log"
+          trap 'rc=$?; if [ "$rc" -ne 0 ]; then tail -n 15 "$LOG" | while IFS= read -r line; do echo "::error::$line"; done; fi' EXIT
+          {
+            git clone --quiet --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+            test "$(git -C "$RUNNER_TEMP/flutter" rev-parse HEAD)" = "$FLUTTER_COMMIT"
+            echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+            "$RUNNER_TEMP/flutter/bin/flutter" config --no-analytics
+            # --universal (not just --ios): it unpacks the web/engine artifacts,
+            # which is what puts bin/cache/pkg/sky_engine on disk. Without it the
+            # very first `dart pub get` fails with "sky_engine ... doesn't exist".
+            "$RUNNER_TEMP/flutter/bin/flutter" precache --universal --no-android
+            "$RUNNER_TEMP/flutter/bin/flutter" --version
+          } 2>&1 | tee "$LOG"
 
       - name: Show toolchain versions
         run: |
@@ -92,40 +101,52 @@ jobs:
 
       - name: Install dependencies
         run: |
-          set -euo pipefail
-          dart pub get --enforce-lockfile
+          set -eo pipefail
+          LOG="$RUNNER_TEMP/step-pubget.log"
+          trap 'rc=$?; if [ "$rc" -ne 0 ]; then tail -n 15 "$LOG" | while IFS= read -r line; do echo "::error::$line"; done; fi' EXIT
+          {
+            dart pub get --enforce-lockfile
 
-          # appambit_sdk_flutter 1.2.x ships AppambitSdkFlutterPlugin.kt (wrong
-          # case) and `flutter pub get` rejects the plugin entry over it. This is
-          # the same fix release.yml applies; on macOS's case-insensitive
-          # filesystem it renames the file's case in place, or does nothing.
-          find "${PUB_CACHE:-$HOME/.pub-cache}/hosted" \
-            -path '*/appambit_sdk_flutter-*/android/src/main/kotlin/*/AppambitSdkFlutterPlugin.kt' |
-          while read -r f; do
-            mv -v "$f" "$(dirname "$f")/AppAmbitSdkFlutterPlugin.kt"
-          done
+            # appambit_sdk_flutter 1.2.x ships AppambitSdkFlutterPlugin.kt (wrong
+            # case) and `flutter pub get` rejects the plugin entry over it. Same
+            # fix release.yml applies; on a case-insensitive macOS filesystem it
+            # renames the file's case in place, or does nothing.
+            find "${PUB_CACHE:-$HOME/.pub-cache}/hosted" \
+              -path '*/appambit_sdk_flutter-*/android/src/main/kotlin/*/AppambitSdkFlutterPlugin.kt' |
+            while read -r f; do
+              mv -v "$f" "$(dirname "$f")/AppAmbitSdkFlutterPlugin.kt"
+            done
 
-          flutter pub get --enforce-lockfile
+            flutter pub get --enforce-lockfile
+          } 2>&1 | tee "$LOG"
 
       # No ios/ directory is tracked, so generate it. `flutter create` leaves
       # existing files (lib/, pubspec.yaml, android/, ...) untouched.
       - name: Generate iOS project
         run: |
-          # --no-pub: flutter create's implicit pub get has no macOS-tenant patch
-          # for the appambit filename and only repeats the step above.
-          flutter create --platforms=ios --org com.looper --project-name looper_player --no-pub .
-          test -f ios/Runner.xcodeproj/project.pbxproj
-          ls -la ios
-          # Re-run so .flutter-plugins-dependencies knows about the new iOS target.
-          flutter pub get --enforce-lockfile
+          set -eo pipefail
+          LOG="$RUNNER_TEMP/step-create.log"
+          trap 'rc=$?; if [ "$rc" -ne 0 ]; then tail -n 15 "$LOG" | while IFS= read -r line; do echo "::error::$line"; done; fi' EXIT
+          {
+            # --no-pub: flutter create's implicit pub get would repeat the step
+            # above without the appambit filename fix.
+            flutter create --platforms=ios --org com.looper --project-name looper_player --no-pub .
+            test -f ios/Runner.xcodeproj/project.pbxproj
+            ls -la ios
+            # Re-run so .flutter-plugins-dependencies knows about the iOS target.
+            flutter pub get --enforce-lockfile
+          } 2>&1 | tee "$LOG"
 
       - name: Configure iOS project
         env:
           BUNDLE_ID: ${{ inputs.bundle_id }}
           IOS_MIN_VERSION: ${{ env.IOS_MIN_VERSION }}
         run: |
-          set -euo pipefail
+          set -eo pipefail
+          LOG="$RUNNER_TEMP/step-configure.log"
+          trap 'rc=$?; if [ "$rc" -ne 0 ]; then tail -n 15 "$LOG" | while IFS= read -r line; do echo "::error::$line"; done; fi' EXIT
           FLUTTER_ROOT="$(dirname "$(dirname "$(command -v flutter)")")"
+          {
           python3 - "${BUNDLE_ID:-com.looper.player}" "$IOS_MIN_VERSION" "$FLUTTER_ROOT" <<'PY'
           import pathlib, re, sys
 
@@ -146,7 +167,7 @@ jobs:
           s = podfile.read_text()
           platform_line = f"platform :ios, '{min_version}'"
           if not re.search(rf"^platform :ios, '{re.escape(min_version)}'$", s, re.M):
-              # Uncomment/replace the template's '# platform :ios, \'13.0\''.
+              # Uncomment/replace the template's commented platform line.
               s, n = re.subn(r"^#\s*platform :ios, '[^']*'$", platform_line, s, count=1, flags=re.M)
               if not n:
                   # No commented line: put it after the last 'source' line.
@@ -189,12 +210,13 @@ jobs:
           print(f'pbxproj: {n_bundle} bundle ids, {n_target} deployment targets')
           PY
 
-          grep -n "platform :ios" ios/Podfile
-          grep -n "IPHONEOS_DEPLOYMENT_TARGET" ios/Runner.xcodeproj/project.pbxproj | head -5
+            grep -n "platform :ios" ios/Podfile
+            grep -n "IPHONEOS_DEPLOYMENT_TARGET" ios/Runner.xcodeproj/project.pbxproj | head -5
+          } 2>&1 | tee "$LOG"
 
       - name: Patch Info.plist
         run: |
-          set -euo pipefail
+          set -eo pipefail
           P=ios/Runner/Info.plist
           plist() { /usr/libexec/PlistBuddy -c "$1" "$P"; }
 
@@ -258,11 +280,16 @@ jobs:
       - name: Build (unsigned)
         if: env.SIGNING != 'true'
         run: |
-          flutter build ios --release --no-codesign $DART_DEFINES
-          mkdir -p build/ios-ipa/Payload
-          cp -R build/ios/iphoneos/Runner.app build/ios-ipa/Payload/
-          ( cd build/ios-ipa && zip -qry looper-unsigned.ipa Payload )
-          ls -lh build/ios-ipa/looper-unsigned.ipa
+          set -eo pipefail
+          LOG="$RUNNER_TEMP/step-build.log"
+          trap 'rc=$?; if [ "$rc" -ne 0 ]; then tail -n 15 "$LOG" | while IFS= read -r line; do echo "::error::$line"; done; fi' EXIT
+          {
+            flutter build ios --release --no-codesign $DART_DEFINES
+            mkdir -p build/ios-ipa/Payload
+            cp -R build/ios/iphoneos/Runner.app build/ios-ipa/Payload/
+            ( cd build/ios-ipa && zip -qry looper-unsigned.ipa Payload )
+            ls -lh build/ios-ipa/looper-unsigned.ipa
+          } 2>&1 | tee "$LOG"
 
       - name: Build and export (signed)
         if: env.SIGNING == 'true'
@@ -271,9 +298,12 @@ jobs:
           PROFILE_NAME: ${{ secrets.APPLE_PROVISIONING_PROFILE_NAME }}
           BUNDLE_ID: ${{ inputs.bundle_id }}
         run: |
-          set -euo pipefail
+          set -eo pipefail
+          LOG="$RUNNER_TEMP/step-build-signed.log"
+          trap 'rc=$?; if [ "$rc" -ne 0 ]; then tail -n 15 "$LOG" | while IFS= read -r line; do echo "::error::$line"; done; fi' EXIT
           : "${BUNDLE_ID:=com.looper.player}"
-          cat > ios/ExportOptions.plist <<EOF
+          {
+            cat > ios/ExportOptions.plist <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -288,7 +318,8 @@ jobs:
           </dict>
           </plist>
           EOF
-          flutter build ipa --release --export-options-plist=ios/ExportOptions.plist $DART_DEFINES
+            flutter build ipa --release --export-options-plist=ios/ExportOptions.plist $DART_DEFINES
+          } 2>&1 | tee "$LOG"
 
       - name: Collect IPA
         run: |
