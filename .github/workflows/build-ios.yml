@@ -67,6 +67,12 @@ jobs:
             test "$(git -C "$RUNNER_TEMP/flutter" rev-parse HEAD)" = "$FLUTTER_COMMIT"
             echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
             "$RUNNER_TEMP/flutter/bin/flutter" config --no-analytics
+            # CocoaPods instead of Swift Package Manager. appambit_sdk_flutter's
+            # Package.swift pins an appambit-sdk-ios revision that does not
+            # compile under Swift 6 strict concurrency ("Capture of 'endpoint'
+            # with non-sendable type 'any Endpoint' in an isolated closure").
+            # Its podspec pulls AppAmbitSdk 1.2.0, built with swift_version 5.0.
+            "$RUNNER_TEMP/flutter/bin/flutter" config --no-enable-swift-package-manager
             # --universal (not just --ios): it unpacks the web/engine artifacts,
             # which is what puts bin/cache/pkg/sky_engine on disk. Without it the
             # very first `dart pub get` fails with "sky_engine ... doesn't exist".
