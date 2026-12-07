@@ -1,0 +1,304 @@
+name: Build iOS IPA
+
+# The repository has no ios/ directory yet, so this workflow generates one with
+# `flutter create --platforms=ios`, patches it for Looper (deployment target,
+# background audio, file sharing, bundle id) and then builds.
+#
+# Without signing secrets it produces an UNSIGNED .ipa. That file cannot be
+# installed on a device as-is; it is the input for a re-signing tool such as
+# Sideloadly or AltStore, which sign it with the user's own Apple ID.
+#
+# With the secrets listed at the bottom it produces a signed, installable .ipa.
+
+on:
+  workflow_dispatch:
+    inputs:
+      bundle_id:
+        description: 'iOS bundle identifier (must be unique for signing)'
+        type: string
+        required: false
+        default: 'com.looper.player'
+  # Runs once when this workflow itself is added/changed, so the first build
+  # starts without anyone pressing a button. Normal pushes do not trigger it.
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-ios.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios
+  cancel-in-progress: true
+
+env:
+  # Same toolchain as release.yml; the iOS targets need this Flutter.
+  FLUTTER_VERSION: '3.50.1'
+  FLUTTER_COMMIT: 'ae9b586f34a8443573f82ef57c3bf914a908cbf7'
+  # mpv_audio_kit 0.4.5 targets iOS 15.0 and macOS 12.0.
+  IOS_MIN_VERSION: '15.0'
+
+jobs:
+  build-ios:
+    runs-on: macos-15 # arm64 (M1), free for public repositories
+    timeout-minutes: 120
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Flutter
+        run: |
+          git clone --quiet --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          test "$(git -C "$RUNNER_TEMP/flutter" rev-parse HEAD)" = "$FLUTTER_COMMIT"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/flutter/bin/flutter" config --no-analytics
+          "$RUNNER_TEMP/flutter/bin/flutter" precache --ios
+          "$RUNNER_TEMP/flutter/bin/flutter" --version
+
+      - name: Show toolchain versions
+        run: |
+          xcodebuild -version
+          xcode-select -p
+          pod --version
+          rustc --version
+          cargo --version
+
+      # metadata_god is a flutter_rust_bridge plugin: cargokit compiles Rust
+      # during pod install, so the iOS targets must exist.
+      - name: Add Rust iOS targets
+        run: rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+
+      - name: Create env.json
+        env:
+          ENV_JSON_BASE64: ${{ secrets.ENV_JSON_BASE64 }}
+        run: |
+          if [ -n "$ENV_JSON_BASE64" ]; then
+            umask 077
+            echo "$ENV_JSON_BASE64" | base64 --decode > env.json
+            echo "DART_DEFINES=--dart-define-from-file=env.json" >> "$GITHUB_ENV"
+          else
+            echo "::warning::ENV_JSON_BASE64 not set; building without env.json"
+          fi
+
+      - name: Install dependencies
+        run: |
+          dart pub get --enforce-lockfile || {
+            echo "::warning::dart pub get failed; retrying after the appambit filename fix"
+            find "${PUB_CACHE:-$HOME/.pub-cache}/hosted" \
+              -path '*/appambit_sdk_flutter-*/android/src/main/kotlin/*/AppambitSdkFlutterPlugin.kt' |
+            while read -r f; do
+              mv -v "$f" "$(dirname "$f")/AppAmbitSdkFlutterPlugin.kt"
+            done
+            dart pub get --enforce-lockfile
+          }
+          flutter pub get --enforce-lockfile
+
+      # No ios/ directory is tracked, so generate it. `flutter create` leaves
+      # existing files (lib/, pubspec.yaml, android/, ...) untouched.
+      - name: Generate iOS project
+        run: |
+          # --no-pub: flutter create's implicit pub get has no macOS-tenant patch
+          # for the appambit filename and only repeats the step above.
+          flutter create --platforms=ios --org com.looper --project-name looper_player --no-pub .
+          test -f ios/Runner.xcodeproj/project.pbxproj
+          ls -la ios
+          # Re-run so .flutter-plugins-dependencies knows about the new iOS target.
+          flutter pub get --enforce-lockfile
+
+      - name: Configure iOS project
+        env:
+          BUNDLE_ID: ${{ inputs.bundle_id }}
+          IOS_MIN_VERSION: ${{ env.IOS_MIN_VERSION }}
+        run: |
+          set -euo pipefail
+          python3 - "${BUNDLE_ID:-com.looper.player}" "$IOS_MIN_VERSION" <<'PY'
+          import pathlib, re, sys
+
+          bundle_id, min_version = sys.argv[1], sys.argv[2]
+
+          # --- Podfile: platform floor -------------------------------------
+          podfile = pathlib.Path('ios/Podfile')
+          s = podfile.read_text()
+          platform_line = f"platform :ios, '{min_version}'"
+          if not re.search(rf"^platform :ios, '{re.escape(min_version)}'$", s, re.M):
+              # Uncomment/replace the template's '# platform :ios, \'13.0\''.
+              s, n = re.subn(r"^#\s*platform :ios, '[^']*'$", platform_line, s, count=1, flags=re.M)
+              if not n:
+                  # No commented line: put it after the last 'source' line.
+                  m = list(re.finditer(r"^source .*$", s, re.M))
+                  pos = m[-1].end() if m else 0
+                  s = s[:pos] + "\n" + platform_line + s[pos:]
+              podfile.write_text(s)
+              print(f'Podfile: {platform_line}')
+
+          # --- Podfile: same floor for every pod ---------------------------
+          s = podfile.read_text()
+          if "IPHONEOS_DEPLOYMENT_TARGET" not in s:
+              m = re.search(r'^([ \t]*)flutter_additional_ios_build_settings\(target\)[ \t]*$', s, re.M)
+              if not m:
+                  raise SystemExit('no post_install target loop in ios/Podfile')
+              i = m.group(1)
+              s = s[:m.end()] + (
+                  f"\n{i}target.build_configurations.each do |config|"
+                  f"\n{i}  config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '{min_version}'"
+                  f"\n{i}end") + s[m.end():]
+              podfile.write_text(s)
+              print(f'Podfile post_install: deployment target {min_version}')
+
+          # --- Xcode project: bundle id + deployment target --------------
+          proj = pathlib.Path('ios/Runner.xcodeproj/project.pbxproj')
+          s = proj.read_text()
+
+          def bundle(m):
+              old = m.group(1)
+              new = f'{bundle_id}.RunnerTests' if old.endswith('.RunnerTests') else bundle_id
+              return f'PRODUCT_BUNDLE_IDENTIFIER = {new};'
+
+          s, n_bundle = re.subn(r'PRODUCT_BUNDLE_IDENTIFIER = ([^;]+);', bundle, s)
+          s, n_target = re.subn(r'IPHONEOS_DEPLOYMENT_TARGET = [0-9.]+;',
+                                f'IPHONEOS_DEPLOYMENT_TARGET = {min_version};', s)
+          if not n_bundle or not n_target:
+              raise SystemExit(f'pbxproj patch missed '
+                               f'(bundle={n_bundle}, target={n_target})')
+          proj.write_text(s)
+          print(f'pbxproj: {n_bundle} bundle ids, {n_target} deployment targets')
+          PY
+
+          grep -n "platform :ios" ios/Podfile
+          grep -n "IPHONEOS_DEPLOYMENT_TARGET" ios/Runner.xcodeproj/project.pbxproj | head -5
+
+      - name: Patch Info.plist
+        run: |
+          set -euo pipefail
+          P=ios/Runner/Info.plist
+          plist() { /usr/libexec/PlistBuddy -c "$1" "$P"; }
+
+          # Background playback (required by mpv_audio_kit on iOS).
+          plist "Add :UIBackgroundModes array" 2>/dev/null || true
+          plist "Add :UIBackgroundModes:0 string audio" 2>/dev/null || true
+
+          # iOS has no shared filesystem: music arrives through the Files app,
+          # so the app's Documents folder must be visible there.
+          plist "Add :UIFileSharingEnabled bool true" 2>/dev/null || true
+          plist "Add :LSSupportsOpeningDocumentsInPlace bool true" 2>/dev/null || true
+
+          plist "Add :NSAppleMusicUsageDescription string Looper reads the music files you choose to add to your library." 2>/dev/null || true
+          plist "Add :CFBundleDisplayName string Looper" 2>/dev/null || true
+          plist "Add :ITSAppUsesNonExemptEncryption bool false" 2>/dev/null || true
+
+          plutil -lint "$P"
+          plutil -p "$P"
+
+      - name: Determine signing mode
+        env:
+          CERT: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          PROFILE: ${{ secrets.APPLE_PROVISIONING_PROFILE }}
+        run: |
+          if [ -n "$CERT" ] && [ -n "$PROFILE" ]; then
+            echo "SIGNING=true" >> "$GITHUB_ENV"
+            echo "Signing secrets found: building a signed IPA."
+          else
+            echo "SIGNING=false" >> "$GITHUB_ENV"
+            echo "No signing secrets: building an unsigned IPA."
+          fi
+
+      - name: Install signing certificate and profile
+        if: env.SIGNING == 'true'
+        env:
+          CERT: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          CERT_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          PROFILE: ${{ secrets.APPLE_PROVISIONING_PROFILE }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(uuidgen)"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security default-keychain -s "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+
+          echo "$CERT" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" -P "$CERT_PASSWORD" \
+            -T /usr/bin/codesign -T /usr/bin/security
+          security set-key-partition-list -S apple-tool:,apple:,codesign: \
+            -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          echo "$PROFILE" | base64 --decode > "$RUNNER_TEMP/profile.mobileprovision"
+          cp "$RUNNER_TEMP/profile.mobileprovision" \
+            "$HOME/Library/MobileDevice/Provisioning Profiles/profile.mobileprovision"
+          security find-identity -v -p codesigning "$KEYCHAIN"
+
+      - name: Build (unsigned)
+        if: env.SIGNING != 'true'
+        run: |
+          flutter build ios --release --no-codesign $DART_DEFINES
+          mkdir -p build/ios-ipa/Payload
+          cp -R build/ios/iphoneos/Runner.app build/ios-ipa/Payload/
+          ( cd build/ios-ipa && zip -qry looper-unsigned.ipa Payload )
+          ls -lh build/ios-ipa/looper-unsigned.ipa
+
+      - name: Build and export (signed)
+        if: env.SIGNING == 'true'
+        env:
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          PROFILE_NAME: ${{ secrets.APPLE_PROVISIONING_PROFILE_NAME }}
+          BUNDLE_ID: ${{ inputs.bundle_id }}
+        run: |
+          set -euo pipefail
+          : "${BUNDLE_ID:=com.looper.player}"
+          cat > ios/ExportOptions.plist <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key><string>development</string>
+            <key>teamID</key><string>${TEAM_ID}</string>
+            <key>signingStyle</key><string>manual</string>
+            <key>provisioningProfiles</key>
+            <dict><key>${BUNDLE_ID}</key><string>${PROFILE_NAME}</string></dict>
+            <key>stripSwiftSymbols</key><true/>
+            <key>compileBitcode</key><false/>
+          </dict>
+          </plist>
+          EOF
+          flutter build ipa --release --export-options-plist=ios/ExportOptions.plist $DART_DEFINES
+
+      - name: Collect IPA
+        run: |
+          set -euo pipefail
+          mkdir -p build/ios-out
+          if [ "$SIGNING" = "true" ]; then
+            cp build/ios/ipa/*.ipa build/ios-out/
+          else
+            cp build/ios-ipa/looper-unsigned.ipa build/ios-out/
+          fi
+          ls -lh build/ios-out
+
+      - name: Remove signing material
+        if: always()
+        run: |
+          rm -rf "$RUNNER_TEMP/signing.keychain-db" "$RUNNER_TEMP/cert.p12" \
+                 "$RUNNER_TEMP/profile.mobileprovision" ios/ExportOptions.plist
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: looper-ios-ipa
+          path: build/ios-out/*.ipa
+          if-no-files-found: error
+          retention-days: 14
+
+# Secrets, only needed for a signed, installable IPA (Settings -> Secrets ->
+# Actions). Without them the job still succeeds and uploads an unsigned IPA:
+#   APPLE_CERTIFICATE_P12            base64 of an Apple Distribution / Development .p12
+#   APPLE_CERTIFICATE_PASSWORD       password for that .p12
+#   APPLE_PROVISIONING_PROFILE       base64 of the .mobileprovision for the bundle id
+#   APPLE_PROVISIONING_PROFILE_NAME  its name as shown in the Apple Developer portal
+#   APPLE_TEAM_ID                    Apple Developer team id
+#   ENV_JSON_BASE64                  optional, same env.json used by release.yml
